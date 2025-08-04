@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>🔥 ระบบดับไฟอัตโนมัติ 🔥</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mqtt/4.3.7/mqtt.min.js" defer></script>
+<style>
+body { font-family: Arial, sans-serif; background: #f4f4f4; margin: 0; padding: 20px; }
+.dashboard { max-width: 1200px; margin: auto; display: grid; gap: 20px; }
+header { background: #343a40; color: #fff; padding: 10px 20px; border-radius: 8px; display: flex; justify-content: space-between; align-items: center; }
+header h1 { margin: 0; font-size: 24px; }
+#connection-status.online span { color: #28a745; font-weight: bold; }
+#connection-status.offline span { color: #dc3545; font-weight: bold; }
+#connection-status.connecting span { color: #ffc107; font-weight: bold; }
+section { background: #fff; padding: 20px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+button { padding: 15px 25px; font-size: 18px; margin: 5px; border: none; border-radius: 5px; cursor: pointer; transition: 0.3s; }
+button:disabled { opacity: 0.6; cursor: not-allowed; }
+#motor-up, #motor-down, #motor-left, #motor-right { background: #007bff; color: #fff; }
+#motor-up:hover:not(:disabled), #motor-down:hover:not(:disabled), #motor-left:hover:not(:disabled), #motor-right:hover:not(:disabled) { background: #0056b3; }
+#fire1, #fire2 { background: #dc3545; color: #fff; }
+#fire1.fired, #fire2.fired { background: #ffc107; }
+#refill-btn { background: #28a745; color: #fff; }
+#refill-btn:hover:not(:disabled) { background: #218838; }
+#emergency-btn { background: #000; color: #fff; font-weight: bold; }
+#flame-status.safe { color: #28a745; font-weight: bold; }
+#flame-status.danger { color: #dc3545; font-weight: bold; }
+#fire-status.waiting { color: #ffc107; font-weight: bold; }
+#fire-status.fired { color: #dc3545; font-weight: bold; }
+#fire-status.refill { color: #28a745; font-weight: bold; }
+.alert { background: #f8d7da; color: #721c24; padding: 10px; border-radius: 5px; margin: 10px 0; }
+.alert.success { background: #d4edda; color: #155724; }
+.alert.warning { background: #fff3cd; color: #856404; }
+</style>
+</head>
+<body>
+<div class="dashboard">
+  <header>
+    <h1>🔥 ระบบดับไฟอัตโนมัติ 🔥</h1>
+    <div id="connection-status" class="offline">เชื่อมต่อ: <span>ออฟไลน์</span></div>
+  </header>
+
+  <!-- กล้อง -->
+  <section>
+    <img id="video-stream" src="http://ESP32_CAM_IP/stream" alt="ภาพกล้อง" width="100%" />
+  </section>
+
+  <!-- สถานะ Auto Search -->
+  <section>
+    <h2>โหมดค้นหาไฟ</h2>
+    <p>สถานะการค้นหา: <span id="auto-search">รอเริ่ม</span></p>
+  </section>
+
+  <!-- เซ็นเซอร์ไฟ -->
+  <section>
+    <h2>สถานะเซ็นเซอร์ไฟ</h2>
+    <p id="flame-status" class="safe">ไม่พบไฟ</p>
+    <p>ค่าเซ็นเซอร์: <span id="sensor-value">--</span></p>
+    <p>เวลาตรวจสอบล่าสุด: <span id="last-sensor-time">--</span></p>
+  </section>
+
+  <!-- ควบคุมมอเตอร์ -->
+  <section>
+    <h2>ควบคุมมอเตอร์</h2>
+    <div>
+      <button id="motor-left" onclick="sendCommand('fire_control/motor_dir','LEFT')" disabled>← ซ้าย</button>
+      <button id="motor-right" onclick="sendCommand('fire_control/motor_dir','RIGHT')" disabled>ขวา →</button>
+    </div>
+    <div>
+      <button id="motor-up" onclick="sendCommand('fire_control/motor','UP')" disabled>ขึ้น ↑</button>
+      <button id="motor-down" onclick="sendCommand('fire_control/motor','DOWN')" disabled>ลง ↓</button>
+    </div>
+    <p>ตำแหน่ง: <span id="motor-pos">0°</span></p>
+    <p>สถานะ: <span id="motor-dir">หยุด</span></p>
+  </section>
+
+  <!-- ยิงลมดับไฟ -->
+  <section>
+    <h2>ยิงลมดับไฟ</h2>
+    <button id="fire1" onclick="fireCommand('FIRE1')" disabled>FIRE 1</button>
+    <button id="fire2" onclick="fireCommand('FIRE2')" disabled>FIRE 2</button>
+    <p id="fire-status" class="waiting">สถานะ: รอยิง</p>
+  </section>
+
+  <!-- แจ้งเตือน -->
+  <section>
+    <div id="alert-message"></div>
+    <button id="refill-btn" onclick="sendCommand('fire_control/fire','REFILL')" disabled>REFILL</button>
+    <button id="emergency-btn" onclick="sendCommand('fire_control/system','STOP')">🛑 Emergency Stop</button>
+  </section>
+</div>
+
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+  let client = null;
+  let reconnectTimer = null;
+  let lastSensorTime = Date.now();
+  let fireReady = false;
+  let connectionAttempts = 0;
+  const maxReconnectAttempts = 10;
+  const reconnectDelay = 3000;
+
+  // Performance optimization: Debounce function
+  const debounce = (func, wait) => {
+    let timeout;
+    return function executedFunction(...args) {
+      const later = () => {
+        clearTimeout(timeout);
+        func(...args);
+      };
+      clearTimeout(timeout);
+      timeout = setTimeout(later, wait);
+    };
+  };
+
+  // Optimized text setter with caching
+  const textCache = new Map();
+  const setText = (id, text, cls) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    
+    const cacheKey = `${id}_${text}_${cls}`;
+    if (textCache.get(cacheKey)) return;
+    
+    if (el.innerText !== text) el.innerText = text;
+    if (cls && el.className !== cls) el.className = cls;
+    
+    textCache.set(cacheKey, true);
+    setTimeout(() => textCache.delete(cacheKey), 1000); // Clear cache after 1s
+  };
+
+  // Enhanced alert system
+  const showAlert = (message, type = 'warning') => {
+    const alertDiv = document.getElementById('alert-message');
+    alertDiv.innerHTML = `<div class="alert ${type}">${message}</div>`;
+    setTimeout(() => alertDiv.innerHTML = '', 5000);
+  };
+
+  // Camera stream optimization with retry mechanism
+  const setupCameraStream = () => {
+    const cam = document.getElementById('video-stream');
+    let retryCount = 0;
+    const maxRetries = 5;
+
+    cam.onerror = () => {
+      retryCount++;
+      if (retryCount <= maxRetries) {
+        setTimeout(() => {
+          cam.src = cam.src.split('?')[0] + '?' + Date.now();
+        }, 2000 * retryCount); // Exponential backoff
+      } else {
+        showAlert('⚠️ ไม่สามารถเชื่อมต่อกล้องได้', 'warning');
+      }
+    };
+
+    cam.onload = () => {
+      retryCount = 0; // Reset retry count on success
+    };
+  };
+
+  // MQTT connection with enhanced error handling
+  const connectMQTT = () => {
+    if (connectionAttempts >= maxReconnectAttempts) {
+      setText('connection-status', 'เชื่อมต่อ: ล้มเหลว', 'offline');
+      showAlert('❌ ไม่สามารถเชื่อมต่อ MQTT ได้ กรุณารีเฟรชหน้าเว็บ', 'warning');
+      return;
+    }
+
+    setText('connection-status', 'เชื่อมต่อ: กำลังเชื่อมต่อ...', 'connecting');
+    
+    try {
+      client = mqtt.connect('wss://broker.hivemq.com:8884/mqtt', {
+        keepalive: 60,
+        reconnectPeriod: 0, // Disable auto-reconnect, we'll handle it manually
+        connectTimeout: 10000,
+        clean: true
+      });
+
+      client.on('connect', () => {
+        connectionAttempts = 0;
+        setText('connection-status', 'เชื่อมต่อ: ออนไลน์', 'online');
+        client.subscribe('fire_control/#');
+        enableControls(true);
+        showAlert('✅ เชื่อมต่อ MQTT สำเร็จ', 'success');
+      });
+
+      client.on('message', (topic, message) => {
+        const msg = message.toString();
+        console.log(`MQTT: ${topic} = ${msg}`);
+
+        if (topic === 'fire_control/flame') {
+          lastSensorTime = Date.now();
+          fireReady = msg === 'DETECTED';
+          setText('flame-status', fireReady ? 'พบไฟ' : 'ไม่พบไฟ', fireReady ? 'danger' : 'safe');
+          setText('last-sensor-time', new Date().toLocaleTimeString());
+        }
+
+        if (topic === 'fire_control/status') {
+          if (msg.includes('DONE')) {
+            setText('fire-status', `สถานะ: ${msg}`, 'fired');
+            setTimeout(() => setText('fire-status', 'สถานะ: รอยิง', 'waiting'), 5000);
+          }
+          if (msg.includes('REFILL')) setText('fire-status', 'สถานะ: ต้องเติมลม', 'refill');
+          if (msg.includes('SEARCHING')) setText('auto-search', 'กำลังค้นหา...');
+          if (msg.includes('FOUND')) setText('auto-search', 'พบไฟ หยุดค้นหา');
+        }
+
+        if (topic === 'fire_control/motor_pos') setText('motor-pos', msg + '°');
+        if (topic === 'fire_control/motor_dir_status') setText('motor-dir', msg);
+      });
+
+      client.on('error', (error) => {
+        console.error('MQTT Error:', error);
+        showAlert('⚠️ เกิดข้อผิดพลาดในการเชื่อมต่อ MQTT', 'warning');
+      });
+
+      client.on('close', () => {
+        setText('connection-status', 'เชื่อมต่อ: ออฟไลน์', 'offline');
+        enableControls(false);
+        scheduleReconnect();
+      });
+
+      client.on('offline', () => {
+        setText('connection-status', 'เชื่อมต่อ: ออฟไลน์', 'offline');
+        enableControls(false);
+      });
+
+    } catch (error) {
+      console.error('MQTT Connection Error:', error);
+      connectionAttempts++;
+      scheduleReconnect();
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => {
+      connectionAttempts++;
+      connectMQTT();
+    }, reconnectDelay);
+  };
+
+  const enableControls = (enabled) => {
+    const controls = ['motor-left', 'motor-right', 'motor-up', 'motor-down', 'fire1', 'fire2', 'refill-btn'];
+    controls.forEach(id => {
+      const btn = document.getElementById(id);
+      if (btn) btn.disabled = !enabled;
+    });
+  };
+
+  // Enhanced sensor timeout with better feedback
+  setInterval(() => {
+    const timeSinceLastSensor = Date.now() - lastSensorTime;
+    if (timeSinceLastSensor > 10000) { // 10 seconds timeout
+      setText('flame-status', 'เซ็นเซอร์ไม่ตอบสนอง', 'danger');
+      setText('auto-search', 'หยุด (Sensor Error)');
+      showAlert('⚠️ Flame Sensor ไม่ตอบสนองเกิน 10 วินาที', 'warning');
+    } else if (timeSinceLastSensor > 5000) {
+      setText('flame-status', 'เซ็นเซอร์ช้า', 'danger');
+    }
+  }, 2000);
+
+  // Debounced command sending
+  const debouncedSendCommand = debounce((topic, payload) => {
+    if (client && client.connected) {
+      client.publish(topic, payload);
+      console.log(`Sending: ${topic} = ${payload}`);
+    } else {
+      showAlert('❌ ไม่สามารถส่งคำสั่งได้ - ไม่เชื่อมต่อ MQTT', 'warning');
+    }
+  }, 100);
+
+  // Initialize
+  setupCameraStream();
+  connectMQTT();
+
+  // Global functions
+  window.sendCommand = (topic, payload) => debouncedSendCommand(topic, payload);
+  
+  window.fireCommand = (valve) => {
+    if (!fireReady) {
+      showAlert('❌ ยังไม่พบไฟ! ไม่สามารถยิงได้', 'warning');
+      return;
+    }
+    sendCommand('fire_control/fire', valve);
+    setText('fire-status', 'สถานะ: กำลังยิง...', 'fired');
+  };
+
+  // Cleanup on page unload
+  window.addEventListener('beforeunload', () => {
+    if (client) {
+      client.end();
+    }
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+    }
+  });
+});
+</script>
+</body>
+</html>
